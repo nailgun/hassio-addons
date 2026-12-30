@@ -112,6 +112,10 @@ class Framing:
         # Search the whole frame at reduced resolution, then verify the rim
         # at native resolution. Never use the moving needle for registration.
         _, _, reference = self.night if night else self.day
+        # Smooth only the registration image. Read the needle from the original pixels.
+        blur = ImageFilter.GaussianBlur(1.0)
+        gray = np.asarray(Image.fromarray(gray.astype(np.uint8)).filter(blur), dtype=np.float32)
+        reference = reference.filter(blur)
         stride = 4
         size = 2 * self.radius // stride + 1
         height, width = gray.shape
@@ -187,10 +191,7 @@ class Framing:
             return None
         if score >= 0.96 and degrees == 0:
             return x, y, 1, 0, 0, 1
-        # Suppress camera noise in registration only. The needle uses the original pixels.
-        smooth = Image.fromarray(gray.astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.0))
-        reference = reference.filter(ImageFilter.GaussianBlur(1.0))
-        return self.refine_pose(np.asarray(smooth, dtype=np.float32), reference, x, y, degrees)
+        return self.refine_pose(gray, reference, x, y, degrees)
 
     def refine_pose(self, gray, reference, x, y, degrees):
         sine, cosine = np.sin(np.deg2rad(degrees)), np.cos(np.deg2rad(degrees))
