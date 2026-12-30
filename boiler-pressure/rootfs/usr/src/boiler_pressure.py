@@ -312,7 +312,7 @@ class Gauge:
     def prepare(self, source):
         if source.size != (self.width, self.height):
             return None, None, False, False
-        rgb = np.asarray(source.crop(self.gauge_box).convert('RGB'))
+        rgb = np.asarray(source.convert('RGB'))
         night = bool(np.all(rgb[:, :, :2] == rgb[:, :, 2:]))
         if self.framing is not None:
             source, aligned, relocated = self.framing.register(source, night)
