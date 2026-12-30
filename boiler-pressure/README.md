@@ -39,7 +39,12 @@ python3 generate_framing_reference.py aligned-frame.jpg 1259.2 209.2
 
 Put the two outputs in `framing_reference_day` and `framing_reference_night`
 and restart the add-on. The guard is optional and requires both references
-when enabled. An unverified frame does not produce a pressure reading.
+when enabled. If the original position no longer matches, the add-on looks for
+the reference rim across the frame. It verifies the match at full resolution
+and corrects the position, rotation and moderate changes in viewing angle
+before reading the needle. The calibration stays tied to the original
+references. An ambiguous match or an unverified frame does not produce a
+pressure reading.
 
 A mismatch on three consecutive captures turns on
 `binary_sensor.boiler_pressure_camera_moved`. Use an automation that triggers on
@@ -54,7 +59,8 @@ requests two more frames with two-second waits. A readable newest frame is used
 directly. Otherwise, a pixel median of three distinct frames from the same
 day/night mode is tried with bounded linear contrast amplification.
 
-Every source frame must pass the framing guard. The combined result must have
+Frames that require relocation always use the burst check. Each source frame
+must pass the framing guard and is aligned before combining.
 support from at least two individual enhanced frames within 0.02 bar, and those
 supporting readings must also agree within 0.02 bar. A burst taking over
 20 seconds is discarded. Only an accepted result advances the last-reading

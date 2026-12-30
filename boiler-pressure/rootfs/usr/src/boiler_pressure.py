@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 import paho.mqtt.client as mqtt
-from PIL import Image
+from PIL import Image, ImageFilter
 
 LOGGER = logging.getLogger(__name__)
 STATE_TOPIC = 'boiler_pressure/state'
@@ -70,7 +70,7 @@ class Framing:
             ), min_contrast=0)
             for angle in (-10, -6, -4, -2, 2, 4, 6, 10)
         ])
-        return center, rotated
+        return center, rotated, reference
 
     def normalized_pixels(self, crop, min_contrast=None):
         if min_contrast is None:
@@ -89,7 +89,7 @@ class Framing:
         return self.normalized_pixels(gray[y - r:y + r + 1, x - r:x + r + 1])
 
     def aligned(self, gray, night):
-        reference, rotated = self.night if night else self.day
+        reference, rotated, _ = self.night if night else self.day
         current = self.sample(gray)
         if current is None:
             return None
@@ -106,6 +106,150 @@ class Framing:
                 if shifted is not None and shifted @ reference > center + 0.06:
                     return False
         return True
+
+
+    def relocate(self, gray, night):
+        # Search the whole frame at reduced resolution, then verify the rim
+        # at native resolution. Never use the moving needle for registration.
+        _, _, reference = self.night if night else self.day
+        # Smooth only the registration image. Read the needle from the original pixels.
+        blur = ImageFilter.GaussianBlur(1.0)
+        gray = np.asarray(Image.fromarray(gray.astype(np.uint8)).filter(blur), dtype=np.float32)
+        reference = reference.filter(blur)
+        stride = 4
+        size = 2 * self.radius // stride + 1
+        height, width = gray.shape
+        scaled = np.asarray(Image.fromarray(gray).resize(
+            (width // stride, height // stride), Image.Resampling.BOX,
+        ))
+        small_height, small_width = scaled.shape
+        axis = np.arange(size) - size // 2
+        distance = (axis[:, None] ** 2 + axis[None, :] ** 2) * stride ** 2
+        mask = (30 ** 2 <= distance) & (distance <= 44 ** 2)
+        count = mask.sum()
+        shape = scaled.shape
+        area = np.s_[:small_height - size + 1, :small_width - size + 1]
+        spectrum = np.fft.rfft2(scaled)
+
+        def correlate(frequency, kernel):
+            return np.fft.irfft2(frequency * np.fft.rfft2(kernel, s=shape, axes=(-2, -1)).conj(), s=shape, axes=(-2, -1))[area]
+
+        total = correlate(spectrum, mask)
+        variance = correlate(np.fft.rfft2(scaled ** 2), mask) - total ** 2 / count
+        norm = np.sqrt(np.maximum(variance, 1))
+        best_map = np.full(norm.shape, -1.0)
+        angles = np.zeros(norm.shape, dtype=int)
+        for degrees in range(-35, 36, 5):
+            rotated = reference.rotate(degrees, resample=Image.Resampling.BILINEAR)
+            pixels = np.asarray(rotated.resize((size, size), Image.Resampling.BOX), dtype=np.float32)[mask]
+            pixels -= pixels.mean()
+            length = np.linalg.norm(pixels)
+            if length <= self.min_contrast * np.sqrt(count):
+                continue
+            kernel = np.zeros((size, size), dtype=np.float32)
+            kernel[mask] = pixels / length
+            score = correlate(spectrum, kernel) / norm
+            better = score > best_map
+            angles[better] = degrees
+            best_map[better] = score[better]
+
+        iy, ix = np.unravel_index(best_map.argmax(), best_map.shape)
+        coarse = best_map[iy, ix]
+        y, x = np.ogrid[:best_map.shape[0], :best_map.shape[1]]
+        distinct = (x - ix) ** 2 + (y - iy) ** 2 >= 6 ** 2
+        if coarse < 0.65 or np.any(best_map[distinct] > coarse - 0.06):
+            return None
+
+        center_x = (ix + size // 2) * stride + 1
+        center_y = (iy + size // 2) * stride + 1
+        rotation = angles[iy, ix]
+        r = self.radius
+        matches = []
+        for y in range(max(r, center_y - 5), min(height - r, center_y + 6)):
+            for x in range(max(r, center_x - 5), min(width - r, center_x + 6)):
+                pixels = self.normalized_pixels(gray[y-r:y+r+1, x-r:x+r+1])
+                if pixels is not None:
+                    matches.append((x, y, pixels))
+        if not matches:
+            return None
+        coordinates = [(x, y) for x, y, _ in matches]
+        patches = np.stack([pixels for _, _, pixels in matches])
+        poses = []
+        for degrees in range(max(-35, rotation - 7), min(35, rotation + 7) + 1):
+            rotated = reference.rotate(degrees, resample=Image.Resampling.BILINEAR)
+            pixels = self.normalized_pixels(np.asarray(rotated, dtype=np.float32))
+            if pixels is not None:
+                scores = np.einsum('ij,j->i', patches, pixels)
+                poses.extend((float(score), x, y, degrees) for score, (x, y) in zip(scores, coordinates))
+        if not poses:
+            return None
+        score, x, y, degrees = max(poses)
+        if score < 0.65 or abs(degrees) == 35:
+            return None
+        if any(other > score - 0.025 and max(abs(ox - x), abs(oy - y)) >= 5
+               for other, ox, oy, _ in poses):
+            return None
+        if score >= 0.96 and degrees == 0:
+            return x, y, 1, 0, 0, 1
+        return self.refine_pose(gray, reference, x, y, degrees)
+
+    def refine_pose(self, gray, reference, x, y, degrees):
+        sine, cosine = np.sin(np.deg2rad(degrees)), np.cos(np.deg2rad(degrees))
+        pose = np.array([x, y, cosine, sine, -sine, cosine])
+        initial = pose.copy()
+        rows, columns = np.nonzero(self.mask)
+        u, v = columns - self.radius, rows - self.radius
+        target = self.normalized_pixels(np.asarray(reference, dtype=np.float32))
+
+        def similarity(candidate):
+            x, y, a, b, c, d = candidate
+            px, py = x + a*u + b*v, y + c*u + d*v
+            if (px.min() < 0 or py.min() < 0
+                    or px.max() >= gray.shape[1] - 1 or py.max() >= gray.shape[0] - 1):
+                return -1.0
+            pixels = Gauge.sample(gray, (px, py))
+            pixels -= pixels.mean()
+            norm = np.linalg.norm(pixels)
+            if norm <= self.min_contrast * np.sqrt(pixels.size):
+                return -1.0
+            return float(pixels @ target / norm)
+
+        score = similarity(pose)
+        for step in (1.0, 0.5, 0.25, 0.125):
+            for _ in range(5):
+                improved = False
+                for index in range(len(pose)):
+                    delta = step if index < 2 else step / 24
+                    for direction in (-1, 1):
+                        candidate = pose.copy()
+                        candidate[index] += direction * delta
+                        if abs(candidate[index] - initial[index]) > (4 if index < 2 else 0.35):
+                            continue
+                        value = similarity(candidate)
+                        if value > score + 0.0001:
+                            pose, score = candidate, value
+                            improved = True
+                if not improved:
+                    break
+        scales = np.linalg.svd(pose[2:].reshape(2, 2), compute_uv=False)
+        if score < 0.80 or scales.min() < 0.70 or scales.max() > 1.30:
+            return None
+        return pose
+
+    def register(self, image, night):
+        gray = np.asarray(image.convert('L'), dtype=np.float32)
+        aligned = self.aligned(gray, night)
+        if aligned is True:
+            return image, True, False
+        pose = self.relocate(gray, night)
+        if pose is None:
+            return image, aligned, False
+        x, y, a, b, c, d = pose
+        return image.transform(
+            image.size, Image.Transform.AFFINE,
+            (a, b, x - a*self.x - b*self.y, c, d, y - c*self.x - d*self.y),
+            Image.Resampling.BILINEAR,
+        ), True, True
 
 
 class Gauge:
@@ -165,24 +309,30 @@ class Gauge:
             + u * v * image[j + 1, i + 1]
         )
 
-    def read_frame(self, frame, *, enhance=False, check_framing=True):
+    def prepare(self, source):
+        if source.size != (self.width, self.height):
+            return None, None, False, False
+        rgb = np.asarray(source.convert('RGB'))
+        night = bool(np.all(rgb[:, :, :2] == rgb[:, :, 2:]))
+        if self.framing is not None:
+            source, aligned, relocated = self.framing.register(source, night)
+            if aligned is not True:
+                return None, aligned, night, False
+            return source, aligned, night, relocated
+        return source, None, night, False
+
+    def read_frame(self, frame, *, enhance=False):
         with Image.open(io.BytesIO(frame)) as source:
-            if source.size != (self.width, self.height):
-                return None, None
-            gray = np.asarray(source.convert('L'), dtype=np.float32)
-            one_bar, two_bars = self.one_bar, self.two_bars
-            night = False
-            if self.night_calibration is not None or self.framing is not None:
-                # The camera encodes its infrared image in monochrome.
-                rgb = np.asarray(source.crop(self.gauge_box).convert('RGB'))
-                night = bool(np.all(rgb[:, :, :2] == rgb[:, :, 2:]))
-            if night and self.night_calibration is not None:
-                one_bar, two_bars = self.night_calibration
+            image, aligned, night, relocated = self.prepare(source)
+            if image is None or relocated:
+                return None, aligned
+            return self.read_needle(image, aligned, night, enhance)
 
-        aligned = self.framing.aligned(gray, night) if self.framing is not None and check_framing else None
-        if self.framing is not None and check_framing and aligned is not True:
-            return None, aligned
-
+    def read_needle(self, image, aligned, night, enhance):
+        gray = np.asarray(image.convert('L'), dtype=np.float32)
+        one_bar, two_bars = self.night_calibration if night and self.night_calibration else (
+            self.one_bar, self.two_bars,
+        )
         if enhance:
             crop = gray[self.gauge_box[1]:self.gauge_box[3], self.gauge_box[0]:self.gauge_box[2]]
             low, high = np.percentile(crop, (10, 90))
@@ -212,26 +362,20 @@ class Gauge:
         modes = []
         candidates = []
         for frame in frames:
-            pressure, aligned = self.read_frame(frame, enhance=True)
-            if self.framing is not None and aligned is not True:
-                return None, aligned
-            with Image.open(io.BytesIO(frame)) as image:
-                if image.size != (self.width, self.height):
-                    return None, None
-                rgb = np.asarray(image.crop(self.gauge_box).convert('RGB'))
-                modes.append(bool(np.all(rgb[:, :, :2] == rgb[:, :, 2:])))
+            with Image.open(io.BytesIO(frame)) as source:
+                image, aligned, night, _ = self.prepare(source)
+                if image is None:
+                    return None, aligned
+                pressure, _ = self.read_needle(image, aligned, night, True)
+                modes.append(night)
                 pixels.append(np.asarray(image.convert('RGB'), dtype=np.uint8))
             candidates.append(pressure)
         if len(set(modes)) != 1:
             return None, None
 
         merged = Image.fromarray(np.median(pixels, axis=0).astype(np.uint8))
-        buffer = io.BytesIO()
-        merged.save(buffer, format='PNG')
-        # Every source frame has already passed the framing guard. Filtering
-        # changes texture, so compare the original images with the reference.
-        pressure, _ = self.read_frame(buffer.getvalue(), enhance=True, check_framing=False)
         aligned = True if self.framing is not None else None
+        pressure, _ = self.read_needle(merged, aligned, modes[0], True)
         if pressure is None:
             return None, aligned
         # Require independent single-frame support for the combined measurement.
